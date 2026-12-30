@@ -1,0 +1,201 @@
+name: Build cmux for Windows
+
+# Builds the Rust cmux-tui from manaflow-ai/cmux natively on a Windows runner, the same way
+# upstream's build-windows job does, then packages it as cmux-windows-x86_64.zip.
+# A pushed v* tag (or a manual run with "release" ticked) also publishes a GitHub release.
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      cmux_ref:
+        description: manaflow-ai/cmux branch, tag or commit to build (empty uses CMUX_REF)
+        required: false
+      release:
+        description: Publish a GitHub release (tag v<date>-<commit>)
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CMUX_REPO: manaflow-ai/cmux
+  TARGET: x86_64-pc-windows-gnu
+  ZIG_VERSION: 0.16.0
+  CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUSTFLAGS: -C link-arg=-fuse-ld=lld
+
+jobs:
+  build:
+    runs-on: windows-2025
+    timeout-minutes: 90
+    outputs:
+      cmux_commit: ${{ steps.meta.outputs.cmux_commit }}
+    steps:
+      - name: Check out this repo
+        uses: actions/checkout@v4
+
+      - name: Pick the cmux ref
+        id: ref
+        shell: bash
+        env:
+          REQUESTED_REF: ${{ inputs.cmux_ref }}
+        run: |
+          ref="$REQUESTED_REF"
+          if [[ -z "$ref" ]]; then ref="$(tr -d '[:space:]' < CMUX_REF)"; fi
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
+
+      - name: Check out cmux
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.CMUX_REPO }}
+          ref: ${{ steps.ref.outputs.ref }}
+          path: cmux
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Init the ghostty submodule
+        shell: bash
+        working-directory: cmux
+        run: git submodule update --init --depth 1 ghostty
+
+      - name: Install zig
+        uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ env.ZIG_VERSION }}
+
+      - name: Fetch Ghostty's Zig packages (retried)
+        shell: bash
+        working-directory: cmux
+        run: bash scripts/ci/fetch-ghostty-zig-packages.sh ghostty
+
+      - name: Install the pinned Rust toolchain and Windows target
+        shell: bash
+        working-directory: cmux/cmux-tui
+        run: |
+          rustup toolchain install
+          rustup target add "$TARGET"
+          printf '%s\n' 'C:\msys64\mingw64\bin' >> "$GITHUB_PATH"
+
+      - name: Check the LLVM GNU linker
+        shell: bash
+        run: ld.lld --version
+
+      - name: Build cmux-tui
+        shell: bash
+        working-directory: cmux/cmux-tui
+        run: |
+          unset CMUX_GHOSTTY_SRC
+          export CMUX_TUI_BUILD_COMMIT="$(git -C .. rev-parse HEAD)"
+          export CMUX_TUI_GHOSTTY_COMMIT="$(git -C ../ghostty rev-parse HEAD)"
+          cargo build -p cmux-tui --bin cmux-tui --bin cmux-tui-hook --release --locked --target "$TARGET"
+
+      - name: Smoke test
+        shell: bash
+        run: |
+          exe="cmux/cmux-tui/target/$TARGET/release/cmux-tui.exe"
+          "$exe" --version
+          "$exe" --help > help.txt; head -20 help.txt
+          python cmux/cmux-tui/scripts/smoke-windows-process-wait.py --binary "$exe"
+
+      - name: Package
+        id: meta
+        shell: bash
+        run: |
+          commit="$(git -C cmux rev-parse HEAD)"
+          echo "cmux_commit=$commit" >> "$GITHUB_OUTPUT"
+          pkg=package/cmux
+          mkdir -p "$pkg"
+          bin="cmux/cmux-tui/target/$TARGET/release"
+          cp "$bin/cmux-tui.exe" "$pkg/cmux.exe"
+          cp "$bin/cmux-tui-hook.exe" "$pkg/cmux-tui-hook.exe"
+          cp cmux/LICENSE "$pkg/LICENSE-cmux.txt"
+          cp cmux/THIRD_PARTY_LICENSES.md "$pkg/THIRD_PARTY_LICENSES.md"
+          cp cmux/cmux-tui/ATTRIBUTIONS.md "$pkg/ATTRIBUTIONS.md"
+          cp cmux/ghostty/LICENSE "$pkg/LICENSE-ghostty.txt"
+          cp install.ps1 "$pkg/install.ps1"
+          {
+            echo "cmux source:    https://github.com/$CMUX_REPO/tree/$commit"
+            echo "ghostty commit: $(git -C cmux/ghostty rev-parse HEAD)"
+            echo "version:        $("$pkg/cmux.exe" --version)"
+            echo "target:         $TARGET (release)"
+            echo "built by:       https://github.com/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          } > "$pkg/BUILD-INFO.txt"
+          cat "$pkg/BUILD-INFO.txt"
+          (cd package && 7z a -tzip ../cmux-windows-x86_64.zip cmux >/dev/null)
+          sha256sum cmux-windows-x86_64.zip | tee cmux-windows-x86_64.zip.sha256
+
+      - name: Test install.ps1 (Windows PowerShell 5.1)
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $sentinel = 'C:\cmux-path-sentinel'
+          $dir = Join-Path $env:RUNNER_TEMP 'cmux-install-test'
+          # A user PATH with exactly one entry is the case PowerShell's array unrolling breaks.
+          [Environment]::SetEnvironmentVariable('Path', $sentinel, 'User')
+
+          & .\package\cmux\install.ps1 -InstallDir $dir
+          $entries = [Environment]::GetEnvironmentVariable('Path', 'User') -split ';'
+          if ($entries.Count -ne 2 -or $entries[0] -ne $sentinel -or $entries[1] -ne $dir) {
+            throw "Unexpected user PATH after install: $($entries -join ' | ')"
+          }
+          foreach ($f in 'cmux.exe', 'cmux-tui-hook.exe', 'install.ps1', 'BUILD-INFO.txt') {
+            if (-not (Test-Path (Join-Path $dir $f))) { throw "$f was not installed" }
+          }
+          & (Join-Path $dir 'cmux.exe') --version
+          if ($LASTEXITCODE -ne 0) { throw "installed cmux.exe --version exited $LASTEXITCODE" }
+
+          # Installing again must not add a second PATH entry.
+          & .\package\cmux\install.ps1 -InstallDir $dir
+          $entries = [Environment]::GetEnvironmentVariable('Path', 'User') -split ';'
+          if ($entries.Count -ne 2) { throw "Reinstall changed the user PATH: $($entries -join ' | ')" }
+
+          & (Join-Path $dir 'install.ps1') -Uninstall -InstallDir $dir
+          $after = [Environment]::GetEnvironmentVariable('Path', 'User')
+          if ($after -ne $sentinel) { throw "Unexpected user PATH after uninstall: $after" }
+          if (Test-Path $dir) { throw "$dir still exists after uninstall" }
+          Write-Host 'install.ps1 install, reinstall and uninstall passed'
+
+      - name: Upload the package
+        uses: actions/upload-artifact@v4
+        with:
+          name: cmux-windows-x86_64
+          path: |
+            cmux-windows-x86_64.zip
+            cmux-windows-x86_64.zip.sha256
+          if-no-files-found: error
+
+  release:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v') || inputs.release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download the package
+        uses: actions/download-artifact@v4
+        with:
+          name: cmux-windows-x86_64
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COMMIT: ${{ needs.build.outputs.cmux_commit }}
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            tag="${GITHUB_REF#refs/tags/}"
+          else
+            tag="v$(date -u +%Y.%m.%d)-${COMMIT:0:10}"
+          fi
+          notes="Windows x64 build of cmux-tui from https://github.com/$CMUX_REPO/tree/$COMMIT.
+
+          Install: download cmux-windows-x86_64.zip, unzip it, then run install.ps1 in PowerShell. See the README for details."
+          gh release create "$tag" cmux-windows-x86_64.zip cmux-windows-x86_64.zip.sha256 \
+            --repo "$GITHUB_REPOSITORY" --title "cmux for Windows $tag" --notes "$notes" --target "$GITHUB_SHA"
